@@ -5,8 +5,13 @@ from playwright.sync_api import sync_playwright
 
 USER = {"id": "00000000-0000-0000-0000-00000000000a", "email": "vera@test.dev", "aud": "authenticated", "role": "authenticated",
         "app_metadata": {}, "user_metadata": {}, "created_at": "2026-11-16T00:00:00Z"}
-DB = {t: [] for t in ["profiles","cats","foods","feeding_logs","hydration_logs","litter_logs","weight_logs","vet_visits","care_reports","medications","medication_logs","api_keys","report_generations"]}
+DB = {t: [] for t in ["profiles","cats","foods","feeding_logs","hydration_logs","litter_logs","weight_logs","vet_visits","care_reports","medications","medication_logs","api_keys","report_generations","food_catalog"]}
 DB["profiles"].append({"id": USER["id"], "timezone": "America/Chicago"})
+# two real seed rows (copied from royalcanin.com) so catalog search has something to find
+DB["food_catalog"] += [
+    {"id": "cat-gi-mc", "brand": "Royal Canin Veterinary Diet", "name": "Feline Gastrointestinal Moderate Calorie", "kcal_per_kg": 3436, "kcal_per_cup": 313, "kcal_per_unit": None, "unit_name": None, "source": "manufacturer", "source_url": "https://www.royalcanin.com/us/cats/products/vet-products/feline-gastrointestinal-moderate-calorie-4008"},
+    {"id": "cat-ash", "brand": "Royal Canin", "name": "American Shorthair Adult Dry Cat Food", "kcal_per_kg": 3656, "kcal_per_cup": 333, "kcal_per_unit": None, "unit_name": None, "source": "manufacturer", "source_url": "https://www.royalcanin.com/us/cats/products/retail-products/american-shorthair-adult-4350"},
+]
 DEFAULTS = {"cats": {"sex":"unknown","is_demo":False,"archived_at":None,"daily_kcal_target":None,"birth_date":None,"neutered":None,"estimated_age_months":None},
             "litter_logs": {"symptoms": []}, "medications": {"archived_at": None, "end_date": None, "start_date": None},
             "medication_logs": {"status": "given"}}
@@ -22,6 +27,7 @@ def match(row, k, cond):
     if op == "not": return v is not None if val == "is.null" else True
     if op == "gte": return v is not None and str(v) >= val
     if op == "lt": return v is not None and str(v) < val
+    if op == "ilike": return v is not None and val.strip("%*").lower() in str(v).lower()
     return True
 
 def filt(rows, q):
@@ -103,7 +109,14 @@ with sync_playwright() as pw:
     assert len(DB["cats"]) == 0, "BUG1: segmented toggle submitted the cat form"
     pg.get_by_role("button", name="Save", exact=True).click()
     pg.get_by_role("link", name="Home").wait_for()
-    pg.screenshot(path="/tmp/e2e_2_profile.png")
+    # time zone is a dropdown that saves on pick; Connect Claude is tucked away as optional
+    tzsel = pg.get_by_label("Time zone"); assert tzsel.input_value() == "America/Chicago", tzsel.input_value()
+    tzsel.select_option("America/New_York"); pg.get_by_text("Saved ✓").wait_for()
+    assert DB["profiles"][0]["timezone"] == "America/New_York", DB["profiles"]
+    tzsel.select_option("America/Chicago"); pg.wait_for_timeout(300)
+    assert not pg.get_by_role("button", name="Create connector key").is_visible(), "connector should be collapsed by default"
+    pg.get_by_text("Connect Claude").click(); pg.get_by_text("Most people can skip this.").wait_for()
+    pg.screenshot(path="/tmp/e2e_2_profile.png", full_page=True)
     pg.get_by_role("link", name="Home").click()
     pg.get_by_text("Not logged yet").wait_for()
     pg.get_by_role("link", name="+ Food").click()
@@ -134,6 +147,20 @@ with sync_playwright() as pw:
     pg.get_by_role("button", name="Save", exact=True).click()
     pg.get_by_text("115.5 kcal · 30 g · Indoor Dry").wait_for()
 
+    # "same as before": one tap copies an earlier meal; changing the amount still recalculates
+    pg.get_by_role("button", name="↻ 30 g · Indoor Dry · 115.5 kcal").click()
+    kcal = pg.get_by_label("kcal actually eaten")
+    assert kcal.input_value() == "115.5", repr(kcal.input_value())
+    pg.get_by_label("How much was eaten (g)").fill("60"); assert kcal.input_value() == "231", repr(kcal.input_value())
+    pg.get_by_role("button", name="30 min ago").click()
+    pg.screenshot(path="/tmp/e2e_repeat_meal.png", full_page=True)
+    n = len(DB["feeding_logs"]); pg.get_by_role("button", name="Save", exact=True).click()
+    pg.get_by_text("231 kcal · 60 g · Indoor Dry").wait_for(); assert len(DB["feeding_logs"]) == n + 1
+    # remove it again so the day's totals below stay as before
+    pg.once("dialog", lambda d: d.accept())
+    pg.get_by_role("listitem").filter(has_text="231 kcal · 60 g").get_by_role("button", name="Delete").click()
+    pg.wait_for_timeout(500); assert len(DB["feeding_logs"]) == n, "delete should remove the copied meal"
+
     # the C/D mistake: a kcal/kg number typed into kcal/cup gets caught
     pg.get_by_role("button", name="+ Add a food").click()
     pg.get_by_label("Name", exact=True).fill("C/D"); pg.get_by_label("kcal per cup").fill("3,286")
@@ -158,12 +185,33 @@ with sync_playwright() as pw:
     assert "Indoor Dry" in items[0] and "Tiki Cat Chicken" in items[1], items
     assert "3,850 kcal/kg · 412 kcal/cup" in items[0] and "85 kcal/can" in items[1], items
     pg.screenshot(path="/tmp/e2e_3_log_food.png", full_page=True)
+
+    # new foods were shared to the catalog, except the one the owner saved despite a label warning
+    shared = sorted(c["name"] for c in DB["food_catalog"] if c["source"] == "community")
+    assert shared == ["Indoor Dry", "Tiki Cat Chicken"], shared
+    # catalog search: every word must match name or brand; "Use" copies it into my foods with the label math ready
+    pg.get_by_label("Search foods").fill("gastro moderate")
+    cat_list = pg.get_by_role("list", name="Food catalog"); cat_list.wait_for()
+    assert cat_list.get_by_role("button").count() == 1, cat_list.inner_text()
+    pg.get_by_text("From the brand’s website").wait_for()
+    pg.screenshot(path="/tmp/e2e_catalog.png", full_page=True)
+    cat_list.get_by_role("button", name=re.compile("Gastrointestinal Moderate Calorie")).click()
+    kcal = pg.get_by_label("kcal actually eaten"); pg.get_by_role("button", name="edit food").wait_for()
+    assert kcal.input_value() == "313", repr(kcal.input_value())
+    copied = next(f for f in DB["foods"] if f["name"] == "Feline Gastrointestinal Moderate Calorie")
+    assert copied["catalog_id"] == "cat-gi-mc" and copied["kcal_per_kg"] == 3436, copied
+    pg.get_by_role("button", name="change").click()
+    # once it's in my foods, the catalog no longer offers it twice
+    pg.get_by_label("Search foods").fill("gastro moderate"); pg.get_by_text("No match in the catalog").wait_for()
+    pg.get_by_label("Search foods").fill("")
     pg.get_by_role("tab", name="Water").click()
-    pg.get_by_label("Water (mL)").fill("60")
-    pg.get_by_role("tab", name="Bowl before − after").click(); pg.get_by_role("tab", name="Estimated drunk").click(); pg.wait_for_timeout(300)
+    pg.get_by_label("Bowl before (g)").fill("520"); pg.get_by_label("Bowl after (g)").fill("460")
+    assert pg.get_by_label("Water gone (mL)").input_value() == "60"
+    pg.get_by_role("tab", name="Rough guess").click(); pg.get_by_role("tab", name="Weigh the bowl").click(); pg.wait_for_timeout(300)
     assert len(DB["hydration_logs"]) == 0, "BUG2: water method toggle submitted the form"
-    pg.get_by_role("button", name="Save", exact=True).click(); pg.get_by_text("60 mL").wait_for()
-    assert len(DB["hydration_logs"]) == 1
+    pg.screenshot(path="/tmp/e2e_water.png", full_page=True)
+    pg.get_by_role("button", name="Save", exact=True).click(); pg.get_by_text("60 mL · bowl difference").wait_for()
+    assert len(DB["hydration_logs"]) == 1 and DB["hydration_logs"][0]["method"] == "bowl_difference"
     pg.get_by_role("tab", name="Litter").click()
     pg.get_by_role("button", name="Increase urine clumps").click(); pg.get_by_role("button", name="Increase urine clumps").click()
     pg.get_by_role("button", name="Straining").click()

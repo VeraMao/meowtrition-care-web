@@ -20,6 +20,7 @@ export interface Food {
   kcal_basis?: import('./food').KcalBasis | null   // legacy single-figure columns; use the kcal_per_* fields
   kcal_per_kg: number | null; kcal_per_cup: number | null
   kcal_per_unit: number | null; unit_name: import('./food').UnitName | null
+  catalog_id?: string | null   // set when copied from (or shared to) the shared food catalog
   created_at?: string
 }
 export interface FeedingLog {

@@ -3,18 +3,20 @@ import { useSession } from '../lib/session'
 import { supabase } from '../lib/supabase'
 import { useSubmit } from '../lib/data'
 import type { Cat, Sex } from '../lib/types'
-import { Badge, Button, Card, Field, inputCls, PageFade, Segmented } from '../components/ui'
+import { Badge, Button, Card, Field, inputCls, PageFade, Segmented, Tag } from '../components/ui'
 import { useLoad } from '../lib/data'
 import { connectorUrl, generateKey, sha256Hex } from '../lib/keys'
+import { deviceTz, timeZoneOptions, tzLabel } from '../lib/tz'
 
 export default function Profile() {
   const { session, cats, reloadCats, timezone } = useSession()
   const [editing, setEditing] = useState<Cat | 'new' | null>(cats.length === 0 ? 'new' : null)
   const [tz, setTz] = useState(timezone)
   const { submit } = useSubmit()
-  const saveTz = async () => {
-    try { new Intl.DateTimeFormat('en-US', { timeZone: tz }) } catch { alert('Not a valid time zone, e.g. America/Chicago'); return }
-    if (await submit(async () => supabase.from('profiles').update({ timezone: tz }).eq('id', session!.user.id))) reloadCats()
+  const [tzSaved, setTzSaved] = useState(false)
+  const saveTz = async (value: string) => {
+    setTz(value); setTzSaved(false)
+    if (await submit(async () => supabase.from('profiles').update({ timezone: value }).eq('id', session!.user.id))) { reloadCats(); setTzSaved(true) }
   }
   return (
     <PageFade>
@@ -32,8 +34,12 @@ export default function Profile() {
         : <Button variant="secondary" onClick={() => setEditing('new')}>+ Add cat</Button>}
 
       <Card className="space-y-3">
-        <Field label="Time zone" hint="Daily totals and weekly windows use this.">{id => <input id={id} className={inputCls} value={tz} onChange={e => setTz(e.target.value)} />}</Field>
-        <Button variant="secondary" onClick={saveTz}>Save time zone</Button>
+        <Field label="Time zone" hint={tzSaved ? 'Saved ✓' : 'Daily totals and weekly windows use this. Saves as soon as you pick one.'}>
+          {id => <select id={id} className={inputCls} value={tz} onChange={e => saveTz(e.target.value)}>{timeZoneOptions(tz).map(g => (
+            <optgroup key={g.label} label={g.label}>{g.zones.map(z => <option key={z} value={z}>{tzLabel(z)}</option>)}</optgroup>
+          ))}</select>}
+        </Field>
+        {deviceTz() && deviceTz() !== tz && <Button variant="secondary" onClick={() => saveTz(deviceTz()!)}>Use this device's time zone ({tzLabel(deviceTz()!)})</Button>}
       </Card>
       <ConnectClaude />
       <Card className="flex items-center justify-between">
@@ -103,15 +109,21 @@ function ConnectClaude() {
   const copy = async () => { try { await navigator.clipboard.writeText(fresh!); setCopied(true) } catch { alert('Copy failed. Select the address and copy it manually.') } }
   const active = keys.data?.filter(k => !k.revoked_at) ?? []
   return (
-    <Card className="space-y-3">
-      <div>
-        <h2 className="font-semibold">Connect Claude</h2>
-        <p className="text-sm text-muted">Gives Claude read access to your cats' logs for the weekly review. It only ever sees your own data, and you can disconnect it at any time.</p>
+    <details className="group rounded-xl border border-line p-4" open={!!fresh || active.length > 0}>
+      <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2">
+        <span><span className="font-semibold">Connect Claude</span><Tag kind="optional" /></span>
+        <span aria-hidden className="text-muted transition-transform group-open:rotate-90">›</span>
+      </summary>
+      <div className="mt-3 space-y-3">
+      <div className="space-y-2 text-sm text-muted">
+        <p><b className="text-ink">Most people can skip this.</b> The weekly review on the Health page works without it.</p>
+        <p>It's for people who also use the Claude app and want Claude to read their cat's logs (for example, an automatic weekly summary). Claude only sees your own data, and you can disconnect it at any time.</p>
+        <p>You need a Claude account that lets you add a <b className="text-ink">custom connector</b> (in Claude: Customize → Connectors → Add custom connector). If you don't see that option, this feature won't work for your account yet.</p>
       </div>
       {fresh ? (
         <div role="status" className="space-y-2 rounded-xl border-2 border-ink p-3">
           <p className="font-medium">Your connector address</p>
-          <p className="text-sm">Copy it now. For your safety it is shown only once. In Claude: Settings → Connectors → Add custom connector → paste this address.</p>
+          <p className="text-sm">Copy it now. For your safety it is shown only once. In Claude: Customize → Connectors → + → Add custom connector. Name it “Meowtrition” and paste this address as the server URL.</p>
           <textarea readOnly aria-label="Connector address" rows={3} className={inputCls + ' py-2 font-mono text-xs'} value={fresh} onFocus={e => e.currentTarget.select()} />
           <div className="flex gap-2"><Button onClick={copy}>{copied ? 'Copied ✓' : 'Copy address'}</Button><Button variant="secondary" onClick={() => setFresh(null)}>Done</Button></div>
           <p className="text-xs text-muted">Treat it like a password: anyone with this address can read your cat's logs.</p>
@@ -128,6 +140,7 @@ function ConnectClaude() {
           ))}
         </ul>
       )}
-    </Card>
+      </div>
+    </details>
   )
 }

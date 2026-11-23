@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { AnimatePresence, motion } from 'motion/react'
 import { useSession } from '../lib/session'
@@ -11,7 +11,10 @@ import type { Medication, MedicationLog, MedStatus } from '../lib/types'
 import { MED_STATUS_LABELS } from '../lib/types'
 import type { FeedingLog, Food, HydrationLog, LitterLog, StoolShape, Symptom, WaterMethod, WeightLog } from '../lib/types'
 import { SHAPE_LABELS, SYMPTOM_LABELS } from '../lib/types'
-import { Button, Card, EmergencyNotice, Empty, Field, inputCls, PageFade, Segmented, Stepper } from '../components/ui'
+import { Button, Card, EmergencyNotice, Empty, Field, inputCls, PageFade, Segmented, Stepper, Tag } from '../components/ui'
+import { WhenPicker } from '../components/WhenPicker'
+import { bowlDifference, mealLabel, recentMeals } from '../lib/meals'
+import { addFromCatalog, searchCatalog, shareFood, sourceLabel, type CatalogFood } from '../lib/catalog'
 
 type Tab = 'feeding' | 'water' | 'litter' | 'weight' | 'meds'
 const TABS: { value: Tab; label: string }[] = [
@@ -43,7 +46,7 @@ export default function Log() {
       <Segmented label="Log type" value={tab} options={TABS} onChange={v => { setEditing(null); setParams({ tab: v }) }} />
       <AnimatePresence mode="wait">
         <motion.div key={`${tab}-${key}-${saved}`} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
-          {tab === 'feeding' && <FeedingForm onDone={done} row={editing?.tab === 'feeding' ? editing.row as FeedingLog : undefined} />}
+          {tab === 'feeding' && <FeedingForm onDone={done} row={editing?.tab === 'feeding' ? editing.row as FeedingLog : undefined} recent={history.data?.feedings ?? []} />}
           {tab === 'water' && <WaterForm onDone={done} row={editing?.tab === 'water' ? editing.row as HydrationLog : undefined} />}
           {tab === 'litter' && <LitterForm onDone={done} row={editing?.tab === 'litter' ? editing.row as LitterLog : undefined} />}
           {tab === 'weight' && <WeightForm onDone={done} row={editing?.tab === 'weight' ? editing.row as WeightLog : undefined} />}
@@ -113,7 +116,7 @@ function foodSubtitle(f: Food) {
   return [f.brand, labelSummary(f)].filter(Boolean).join(' · ')
 }
 
-function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) {
+function FeedingForm({ row, onDone, recent }: { row?: FeedingLog; onDone: () => void; recent: FeedingLog[] }) {
   const { cat } = useSession()
   const foods = useLoad(async () => {
     const [{ data, error }, { data: recent }] = await Promise.all([
@@ -135,8 +138,41 @@ function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) 
   const [query, setQuery] = useState('')
   const [foodForm, setFoodForm] = useState<Food | 'new' | null>(null)
   const [notes, setNotes] = useState(row?.notes ?? '')
+  const [copied, setCopied] = useState<string | null>(null)
   const [err, setErr] = useState<string | undefined>()
   const { busy, error, submit } = useSubmit()
+
+  /** Fill the form from an earlier meal; the time stays "now" so it can be saved in one tap. */
+  const repeat = (r: FeedingLog) => {
+    const f = foods.data?.find(x => x.id === r.food_id) ?? null
+    setFood(f); setFoodName(r.food_name_snapshot ?? ''); setQuery('')
+    setUnit(f && r.amount_unit ? r.amount_unit : null)
+    setAmount(r.amount != null ? String(r.amount) : '')
+    setKcal(String(r.kcal)); setNotes('')
+    // keep auto-calculating if the copied kcal matches the food's label math, so changing the amount updates it
+    const u = f && r.amount_unit ? r.amount_unit : null
+    setKcalTouched(!(f && u && r.amount != null && kcalFor(Number(r.amount), u, f) === Number(r.kcal)))
+    setCopied(mealLabel(r))
+  }
+
+  const [catalog, setCatalog] = useState<{ q: string; rows: CatalogFood[]; error?: string } | null>(null)
+  const [adding, setAdding] = useState<string | null>(null)
+  useEffect(() => {
+    const q = query.trim()
+    if (q.length < 2) { setCatalog(null); return }
+    const t = setTimeout(() => {
+      searchCatalog(q).then(rows => setCatalog({ q, rows }), e => setCatalog({ q, rows: [], error: String(e.message ?? e) }))
+    }, 250)
+    return () => clearTimeout(t)
+  }, [query])
+  const mine = new Set((foods.data ?? []).map(f => f.catalog_id).filter(Boolean))
+  const catalogRows = (catalog?.rows ?? []).filter(c => !mine.has(c.id))
+  const pickCatalog = async (c: CatalogFood) => {
+    setAdding(c.id)
+    try { const f = await addFromCatalog(c); foods.reload(); pick(f) }
+    catch (e) { alert(`Couldn't add this food: ${(e as Error).message}`) }
+    finally { setAdding(null) }
+  }
 
   const list = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -188,8 +224,21 @@ function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) 
   const warn = food ? labelWarnings(food) : []
   return (
     <FormShell title="Log food" editing={!!row} error={error} busy={busy} onSubmit={save} onCancel={onDone}>
+      <p className="text-sm text-muted">Only <b className="text-ink">kcal</b> is required. Everything else can be skipped.</p>
+      {!row && recent.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-sm font-medium">Same as before?</p>
+          <div className="flex flex-col gap-2">{recentMeals(recent).map(r => (
+            <button type="button" key={r.id} onClick={() => repeat(r)} aria-pressed={copied === mealLabel(r)}
+              className={`min-h-11 rounded-xl border px-3 py-2 text-left text-sm num ${copied === mealLabel(r) ? 'border-ink bg-ink text-white' : 'border-line hover:bg-soft'}`}>
+              ↻ {mealLabel(r)}
+            </button>
+          ))}</div>
+          {copied && <p role="status" className="text-sm text-muted">Copied. Time is set to now; change it below if needed, then Save.</p>}
+        </div>
+      )}
       <div className="space-y-2">
-        <p className="text-sm font-medium">Food <span className="font-normal text-muted">(optional)</span></p>
+        <p className="text-sm font-medium">Food<Tag kind="optional" /></p>
         {foodName ? (
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 rounded-xl border border-ink px-3 py-2.5">
@@ -203,7 +252,7 @@ function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) 
           </div>
         ) : (
           <>
-            {(foods.data?.length ?? 0) > 5 && <input aria-label="Search foods" className={inputCls} placeholder="Search your foods" value={query} onChange={e => setQuery(e.target.value)} autoComplete="off" />}
+            <input aria-label="Search foods" type="search" className={inputCls} placeholder="Search your foods and the food catalog, e.g. “urinary”" value={query} onChange={e => setQuery(e.target.value)} autoComplete="off" />
             {foods.loading && !foods.data ? <p className="text-sm text-muted">Loading foods…</p> : (
               <ul className="max-h-72 divide-y divide-line overflow-y-auto rounded-xl border border-line" aria-label="Your foods">
                 {list.map(f => (
@@ -213,9 +262,28 @@ function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) 
                     <span aria-hidden className="text-muted">›</span>
                   </button></li>
                 ))}
-                {list.length === 0 && <li className="px-3 py-3 text-sm text-muted">{query ? 'No match.' : 'No saved foods yet.'}</li>}
+                {list.length === 0 && <li className="px-3 py-3 text-sm text-muted">{query ? 'None of your saved foods match.' : 'No saved foods yet.'}</li>}
                 <li><button type="button" onClick={() => setFoodForm('new')} className="flex min-h-12 w-full items-center px-3 text-left font-medium hover:bg-soft">+ Add a food{query ? ` “${query.trim()}”` : ''}</button></li>
               </ul>
+            )}
+            {query.trim().length >= 2 && (
+              <div className="space-y-1.5">
+                <p className="text-sm font-medium">From the food catalog</p>
+                {!catalog || catalog.q !== query.trim() ? <p className="text-sm text-muted">Searching…</p>
+                  : catalog.error ? <p role="alert" className="text-sm">⚠ Couldn't search the catalog: {catalog.error}</p>
+                  : catalogRows.length === 0 ? <p className="text-sm text-muted">No match in the catalog. Add it yourself with “+ Add a food” and share it so the next person doesn't have to.</p>
+                  : <ul className="max-h-80 divide-y divide-line overflow-y-auto rounded-xl border border-line" aria-label="Food catalog">
+                      {catalogRows.map(c => (
+                        <li key={c.id}><button type="button" disabled={adding !== null} onClick={() => pickCatalog(c)} className="flex min-h-12 w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-soft disabled:opacity-60">
+                          <span className="min-w-0"><span className="block">{c.name}</span>
+                            <span className="block text-sm text-muted num">{[c.brand, labelSummary(c)].filter(Boolean).join(' · ')}</span>
+                            <span className="block text-xs text-muted">{sourceLabel(c)}</span></span>
+                          <span aria-hidden className="shrink-0 text-sm font-medium">{adding === c.id ? 'Adding…' : '+ Use'}</span>
+                        </button></li>
+                      ))}
+                    </ul>}
+                {catalogRows.length > 0 && <p className="text-xs text-muted">Recipes change. Check the numbers against your bag or can the first time.</p>}
+              </div>
             )}
             <p className="text-sm text-muted">Or skip this and just enter kcal below.</p>
           </>
@@ -226,7 +294,7 @@ function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) 
         <div className="space-y-2">
           {units.length > 1 && <Segmented label="Measure in" value={unit} onChange={changeUnit}
             options={units.map(u => ({ value: u, label: u === 'g' ? 'Grams' : UNIT_WORD[u][1][0].toUpperCase() + UNIT_WORD[u][1].slice(1) }))} />}
-          <Field label={`How much was eaten (${UNIT_WORD[unit][1]})`}>
+          <Field label={`How much was eaten (${UNIT_WORD[unit][1]})`} tag="optional">
             {id => (
               <div className="space-y-2">
                 <input id={id} inputMode="decimal" className={inputCls} value={amount} onChange={e => changeAmount(e.target.value)} placeholder={unit === 'g' ? 'e.g. 30' : 'e.g. 0.5'} />
@@ -239,12 +307,12 @@ function FeedingForm({ row, onDone }: { row?: FeedingLog; onDone: () => void }) 
           </Field>
         </div>
       )}
-      <Field label="kcal actually eaten" error={err}
+      <Field label="kcal actually eaten" tag="required" error={err}
         hint={food && unit && !kcalTouched && kcal && !Number.isNaN(parseNumber(amount)) ? `Calculated: ${fmtAmount(parseNumber(amount), unit)} at ${unitFigure(food, unit)}. You can change it.` : undefined}>
         {id => <input id={id} inputMode="decimal" className={inputCls} value={kcal} onChange={e => { setKcal(e.target.value); setKcalTouched(true) }} placeholder="e.g. 42.5" />}
       </Field>
-      <Field label="When">{id => <input id={id} type="datetime-local" className={inputCls} value={when} onChange={e => setWhen(e.target.value)} />}</Field>
-      <Field label="Notes (optional)">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
+      <WhenPicker value={when} onChange={setWhen} />
+      <Field label="Notes" tag="optional">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
     </FormShell>
   )
 }
@@ -265,6 +333,7 @@ function FoodForm({ row, initialName, onSaved, onCancel }: { row?: Food; initial
   const [unitName, setUnitName] = useState<UnitName>(row?.unit_name ?? 'can')
   const [err, setErr] = useState<string | null>(null)
   const [ack, setAck] = useState('')    // the warning text the user already confirmed
+  const [share, setShare] = useState(true)
   const { busy, error, submit } = useSubmit()
 
   const parsed = () => {
@@ -288,6 +357,8 @@ function FoodForm({ row, initialName, onSaved, onCancel }: { row?: Food; initial
                     : await supabase.from('foods').insert(body).select().single()
       saved = r.data as Food; return r
     })
+    // share only new foods whose numbers passed every label check; sharing never blocks saving
+    if (ok && saved && !row && share && warnings.length === 0) await shareFood(saved)
     if (ok && saved) onSaved(saved)
   }
 
@@ -318,6 +389,12 @@ function FoodForm({ row, initialName, onSaved, onCancel }: { row?: Food; initial
         </div>
       </div>
       {warnings.length > 0 && <div role="alert" className="space-y-1 rounded-xl border-2 border-ink p-3 text-sm">{warnings.map(w => <p key={w}>⚠ {w}</p>)}</div>}
+      {!row && (
+        <label className="flex items-start gap-3 text-sm">
+          <input type="checkbox" className="mt-0.5 size-5 shrink-0 accent-black" checked={share} onChange={e => setShare(e.target.checked)} />
+          <span>Share this food's name and label calories with other Meowtrition users, so they can find it in search. <span className="text-muted">Nothing about you or your cat is shared.</span>{warnings.length > 0 && share && <span className="text-muted"> (Not shared while the warning above is showing.)</span>}</span>
+        </label>
+      )}
       {(err || error) && <p role="alert" className="text-sm font-medium">{err ?? error}</p>}
       <div className="flex gap-2">
         <Button onClick={save} disabled={busy} className="flex-1">{busy ? 'Saving…' : row ? 'Save food' : 'Add food'}</Button>
@@ -331,29 +408,45 @@ function FoodForm({ row, initialName, onSaved, onCancel }: { row?: Food; initial
 function WaterForm({ row, onDone }: { row?: HydrationLog; onDone: () => void }) {
   const { cat } = useSession()
   const [ml, setMl] = useState(row ? String(row.volume_ml) : '')
-  const [method, setMethod] = useState<WaterMethod>(row?.method ?? 'estimated_drunk')
+  const [method, setMethod] = useState<WaterMethod>(row?.method ?? 'bowl_difference')
+  const [before, setBefore] = useState('')
+  const [after, setAfter] = useState('')
   const [unknown, setUnknown] = useState(row ? row.cat_id === null : false)
   const [when, setWhen] = useState(row ? toLocalInput(row.observed_at) : toInputValue())
   const [notes, setNotes] = useState(row?.notes ?? '')
   const [err, setErr] = useState<string>()
   const { busy, error, submit } = useSubmit()
+  // the scale fills in the mL box; the mL box is always what gets saved
+  const weigh = (b: string, a: string) => { setBefore(b); setAfter(a); const d = bowlDifference(b, a); if (!Number.isNaN(d)) setMl(String(d)) }
   const save = async () => {
     const n = Number(ml)
-    if (ml === '' || !(n >= 0)) { setErr('Enter mL (0 or more).'); return }
+    if (ml === '' || !(n >= 0)) { setErr(method === 'bowl_difference' ? 'Enter both bowl weights ("After" no more than "Before"), or type the mL.' : 'Enter mL (0 or more).'); return }
     setErr(undefined)
     const body = { cat_id: unknown ? null : cat!.id, volume_ml: n, method, observed_at: fromInput(when), notes: notes || null }
     if (await submit(async () => row ? supabase.from('hydration_logs').update(body).eq('id', row.id) : supabase.from('hydration_logs').insert(body))) onDone()
   }
   return (
     <FormShell title="Log water" editing={!!row} error={error} busy={busy} onSubmit={save} onCancel={onDone}>
-      <Field label="Water (mL)" error={err} hint="Only what you measured or estimated. Spills and evaporation make this approximate.">
+      <Segmented label="Water method" value={method} onChange={v => { setMethod(v); setErr(undefined) }}
+        options={[{ value: 'bowl_difference', label: 'Weigh the bowl' }, { value: 'estimated_drunk', label: 'Rough guess' }]} />
+      {method === 'bowl_difference' && (
+        <div className="space-y-3 rounded-xl bg-soft p-3">
+          <p className="text-sm text-muted">Easiest accurate way: put the bowl on a kitchen scale when you fill it, and again later. 1 g of water is about 1 mL.</p>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Bowl before (g)">{id => <input id={id} inputMode="decimal" className={inputCls} placeholder="e.g. 520" value={before} onChange={e => weigh(e.target.value, after)} />}</Field>
+            <Field label="Bowl after (g)">{id => <input id={id} inputMode="decimal" className={inputCls} placeholder="e.g. 455" value={after} onChange={e => weigh(before, e.target.value)} />}</Field>
+          </div>
+          {before !== '' && after !== '' && Number.isNaN(bowlDifference(before, after)) && <p role="alert" className="text-sm">⚠ "After" should be less than or equal to "Before".</p>}
+          <p className="text-xs text-muted">Evaporation and spills count too, so it reads a little high. The trend over days is what matters.</p>
+        </div>
+      )}
+      <Field label={method === 'bowl_difference' ? 'Water gone (mL)' : 'Water (mL)'} tag="required" error={err}
+        hint={method === 'bowl_difference' ? 'Filled in from the two weights. You can also type it.' : "Your best guess is fine. If you really can't tell, skip it: a day with no entry is never counted as 0."}>
         {id => <input id={id} inputMode="decimal" className={inputCls} value={ml} onChange={e => setMl(e.target.value)} />}
       </Field>
-      <Segmented label="Water method" value={method} onChange={setMethod}
-        options={[{ value: 'estimated_drunk', label: 'Estimated drunk' }, { value: 'bowl_difference', label: 'Bowl before − after' }]} />
       <label className="flex min-h-11 items-center gap-3"><input type="checkbox" className="size-5 accent-black" checked={unknown} onChange={e => setUnknown(e.target.checked)} /> Shared bowl, can't tell which cat</label>
-      <Field label="When">{id => <input id={id} type="datetime-local" className={inputCls} value={when} onChange={e => setWhen(e.target.value)} />}</Field>
-      <Field label="Notes (optional)">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
+      <WhenPicker value={when} onChange={setWhen} />
+      <Field label="Notes" tag="optional">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
     </FormShell>
   )
 }
@@ -402,10 +495,10 @@ function LitterForm({ row, onDone }: { row?: LitterLog; onDone: () => void }) {
             className={`min-h-10 rounded-full border px-3 text-sm ${symptoms.includes(s) ? 'border-ink bg-ink text-white' : 'border-line'}`}>{SYMPTOM_LABELS[s]}</button>
         ))}</div>
       </div>
-      <Field label="Hours since last cleaning (optional)">{id => <input id={id} inputMode="decimal" className={inputCls} value={hours} onChange={e => setHours(e.target.value)} />}</Field>
+      <Field label="Hours since last cleaning" tag="optional">{id => <input id={id} inputMode="decimal" className={inputCls} value={hours} onChange={e => setHours(e.target.value)} />}</Field>
       <label className="flex min-h-11 items-center gap-3"><input type="checkbox" className="size-5 accent-black" checked={unknown} onChange={e => setUnknown(e.target.checked)} /> Shared box, can't tell which cat</label>
-      <Field label="When">{id => <input id={id} type="datetime-local" className={inputCls} value={when} onChange={e => setWhen(e.target.value)} />}</Field>
-      <Field label="Notes (optional)">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
+      <WhenPicker value={when} onChange={setWhen} />
+      <Field label="Notes" tag="optional">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
     </FormShell>
   )
 }
@@ -427,7 +520,7 @@ function WeightForm({ row, onDone }: { row?: WeightLog; onDone: () => void }) {
   return (
     <FormShell title="Log weight" editing={!!row} error={error} busy={busy} onSubmit={save} onCancel={onDone}>
       <Field label="Weight (kg)" error={err}>{id => <input id={id} inputMode="decimal" className={inputCls} value={kg} onChange={e => setKg(e.target.value)} />}</Field>
-      <Field label="When">{id => <input id={id} type="datetime-local" className={inputCls} value={when} onChange={e => setWhen(e.target.value)} />}</Field>
+      <WhenPicker value={when} onChange={setWhen} />
     </FormShell>
   )
 }
@@ -505,8 +598,8 @@ function MedsForm({ row, onDone }: { row?: MedicationLog; onDone: () => void }) 
               className={`min-h-10 rounded-full border px-3 text-sm ${status === s ? 'border-ink bg-ink text-white' : 'border-line'}`}>{MED_STATUS_LABELS[s]}</button>
           ))}</div>
         </div>
-        <Field label="When">{id => <input id={id} type="datetime-local" className={inputCls} value={when} onChange={e => setWhen(e.target.value)} />}</Field>
-        <Field label="Notes (optional)" hint="e.g. hid it in a treat, gave it 2 hours late">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
+        <WhenPicker value={when} onChange={setWhen} />
+        <Field label="Notes" tag="optional" hint="e.g. hid it in a treat, gave it 2 hours late">{id => <input id={id} className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />}</Field>
         <p className="text-sm text-muted">This only records what happened. Ask your vet before changing a dose or schedule.</p>
       </>}
     </FormShell>
@@ -551,7 +644,7 @@ function MedForm({ row, onSaved, onCancel }: { row?: Medication; onSaved: (m: Me
         <Field label="Start (optional)">{id => <input id={id} type="date" className={inputCls} value={f.start_date} onChange={set('start_date')} />}</Field>
         <Field label="End (optional)">{id => <input id={id} type="date" className={inputCls} value={f.end_date} onChange={set('end_date')} />}</Field>
       </div>
-      <Field label="Notes (optional)">{id => <input id={id} className={inputCls} value={f.notes} onChange={set('notes')} />}</Field>
+      <Field label="Notes" tag="optional">{id => <input id={id} className={inputCls} value={f.notes} onChange={set('notes')} />}</Field>
       {(err || error) && <p role="alert" className="text-sm font-medium">⚠ {err ?? error}</p>}
       <div className="flex gap-2">
         <Button type="submit" disabled={busy} className="flex-1">{busy ? 'Saving…' : row ? 'Save' : 'Add medication'}</Button>

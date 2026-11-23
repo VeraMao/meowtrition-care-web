@@ -15,11 +15,18 @@ export function Button({ variant = 'primary', className = '', type = 'button', .
   )
 }
 
-export function Field({ label, hint, error, children }: { label: string; hint?: string; error?: string; children: (id: string) => ReactNode }) {
+/** Small "Required" / "Optional" tag next to a field label, so it's obvious what can be skipped. */
+export function Tag({ kind }: { kind: 'required' | 'optional' }) {
+  return kind === 'required'
+    ? <span className="ml-2 rounded-full bg-ink px-2 py-0.5 text-xs font-medium text-white">Required</span>
+    : <span className="ml-2 rounded-full border border-line px-2 py-0.5 text-xs font-normal text-muted">Optional</span>
+}
+
+export function Field({ label, hint, error, tag, children }: { label: string; hint?: string; error?: string; tag?: 'required' | 'optional'; children: (id: string) => ReactNode }) {
   const id = useId()
   return (
     <div className="space-y-1.5">
-      <label htmlFor={id} className="block text-sm font-medium">{label}</label>
+      <label htmlFor={id} className="block text-sm font-medium">{label}{tag && <Tag kind={tag} />}</label>
       {children(id)}
       {hint && !error && <p className="text-sm text-muted">{hint}</p>}
       {error && <p role="alert" className="text-sm font-medium">⚠ {error}</p>}
