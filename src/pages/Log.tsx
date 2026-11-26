@@ -155,13 +155,13 @@ function FeedingForm({ row, onDone, recent }: { row?: FeedingLog; onDone: () => 
     setCopied(mealLabel(r))
   }
 
-  const [catalog, setCatalog] = useState<{ q: string; rows: CatalogFood[]; error?: string } | null>(null)
+  const [catalog, setCatalog] = useState<{ q: string; rows: CatalogFood[] } | null>(null)
   const [adding, setAdding] = useState<string | null>(null)
   useEffect(() => {
     const q = query.trim()
     if (q.length < 2) { setCatalog(null); return }
     const t = setTimeout(() => {
-      searchCatalog(q).then(rows => setCatalog({ q, rows }), e => setCatalog({ q, rows: [], error: String(e.message ?? e) }))
+      searchCatalog(q).then(rows => setCatalog({ q, rows }), e => { console.warn('Food catalog search failed:', e); setCatalog({ q, rows: [] }) })
     }, 250)
     return () => clearTimeout(t)
   }, [query])
@@ -270,7 +270,6 @@ function FeedingForm({ row, onDone, recent }: { row?: FeedingLog; onDone: () => 
               <div className="space-y-1.5">
                 <p className="text-sm font-medium">From the food catalog</p>
                 {!catalog || catalog.q !== query.trim() ? <p className="text-sm text-muted">Searching…</p>
-                  : catalog.error ? <p role="alert" className="text-sm">⚠ Couldn't search the catalog: {catalog.error}</p>
                   : catalogRows.length === 0 ? <p className="text-sm text-muted">No match in the catalog. Add it yourself with “+ Add a food” and share it so the next person doesn't have to.</p>
                   : <ul className="max-h-80 divide-y divide-line overflow-y-auto rounded-xl border border-line" aria-label="Food catalog">
                       {catalogRows.map(c => (
